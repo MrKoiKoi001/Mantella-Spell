@@ -164,7 +164,7 @@ int Property OpenStateOpen = 1 AutoReadOnly
 int Property OpenStateOpening = 2 AutoReadOnly
 ; Goes up whenever the lists of numbers in the state change their length or meaning, together with GAME_PROTOCOL
 ; in src/companion/game_state.py of the Mantella fork. So the server can tell a game mod that is older or newer than itself
-int Property ProtocolNumber = 26 AutoReadOnly
+int Property ProtocolNumber = 27 AutoReadOnly
 ; How many characters (and how many things of each kind) one state lists: what holds if the server names no number,
 ; and the most it can ask for. Papyrus only takes a plain number as the length of an array, so the lists
 ; in AddNearbyToState have room for the highest number
@@ -433,6 +433,8 @@ string Property ACTION_TAKE = "take" AutoReadOnly
 ; drop: the companion lets items of its own fall to the ground where it stands, one or several like give
 string Property ACTION_DROP = "drop" AutoReadOnly
 string Property ACTION_LOOT = "loot" AutoReadOnly
+; store: the companion walks to a container and puts items of its own into it, several like give (from protocol 27 on)
+string Property ACTION_STORE = "store" AutoReadOnly
 ; Riding. claim_horse: the horse named as the target is the companion's own from now on. mount: the companion gets on
 ; its horse and rides after the player. dismount: it gets off. ride_lock: with "on" in the detail the companion no
 ; longer mounts and dismounts when the player does, with "off" it does again
@@ -1281,6 +1283,11 @@ int _tradePrice = 0
 int _tradeDoneCount = 0
 ; buy and sell with several items: the numbers of KEY_COMMAND_ITEMS (empty = one item, _tradeItem)
 int[] _tradeValues
+; store: the walk that is going on leads to a container, into which the companion puts the items of _storeValues
+; (ValuesPerHandOver numbers per item, as KEY_COMMAND_ITEMS brings them)
+bool _isStore = false
+int[] _storeValues
+bool _isStoreOk = false
 ; say: the character the companion speaks to at the moment, which looks at the companion for that long, and
 ; whether its face was changed for it
 Actor _sayListener
@@ -3188,7 +3195,7 @@ int Function RunCommand(int commandHandle, string actionName)
         handOverValues = SKSE_HTTP.getIntArray(commandHandle, KEY_COMMAND_ITEMS)
     EndIf
     If !IsKnownAction(actionName)
-        resultText = "The game mod cannot do '" + actionName + "' yet. So far it can do follow, wait, attack, stand_down, flee, move_to, move, enter, open, close, make_room, face, loot, pick_up, sit, sleep, look_at, gesture, expression, say, sheathe, draw, cast_spell, claim_horse, mount, dismount, ride_lock, call_horse, rename_horse, sneak, lead, auto_heal, buy, sell, equip, unequip, give, take and drop."
+        resultText = "The game mod cannot do '" + actionName + "' yet. So far it can do follow, wait, attack, stand_down, flee, move_to, move, enter, open, close, make_room, face, loot, pick_up, sit, sleep, look_at, gesture, expression, say, sheathe, draw, cast_spell, claim_horse, mount, dismount, ride_lock, call_horse, rename_horse, sneak, lead, auto_heal, buy, sell, equip, unequip, give, take, drop and store."
     ElseIf !companion
         resultText = "You have no character in the game yet. The player has to take a follower along first, then that follower is you."
     ElseIf companion.IsDead()
@@ -3650,7 +3657,7 @@ int Function RunCommand(int commandHandle, string actionName)
         bool isLeaderNamed = actionName == ACTION_FOLLOW && targetText != ""
         bool isTrade = actionName == ACTION_BUY || actionName == ACTION_SELL
         Form tradeItem = None
-        If isLeaderNamed || isTrade || actionName == ACTION_ATTACK || actionName == ACTION_MOVE_TO || actionName == ACTION_LEAD || actionName == ACTION_LOOT || actionName == ACTION_SIT || actionName == ACTION_SLEEP || actionName == ACTION_ENTER
+        If isLeaderNamed || isTrade || actionName == ACTION_ATTACK || actionName == ACTION_MOVE_TO || actionName == ACTION_LEAD || actionName == ACTION_LOOT || actionName == ACTION_SIT || actionName == ACTION_SLEEP || actionName == ACTION_ENTER || actionName == ACTION_STORE
             target = GetTargetForm(commandHandle) as ObjectReference
             resultText = GetTargetProblem(companion, target, targetText, actionName == ACTION_ATTACK)
         EndIf
@@ -3676,6 +3683,12 @@ int Function RunCommand(int commandHandle, string actionName)
             int itemLow = SKSE_HTTP.getInt(commandHandle, KEY_COMMAND_ITEM_LOW, 0)
             lootItem = GetFormFromHalves(itemHigh, itemLow)
             resultText = GetLootProblem(target, lootItem, itemHigh != 0 || itemLow != 0)
+        EndIf
+        int[] storeValues
+        If resultText == "" && actionName == ACTION_STORE
+            ; The items come as a list of numbers, like those of give with several items
+            storeValues = SKSE_HTTP.getIntArray(commandHandle, KEY_COMMAND_ITEMS)
+            resultText = GetStoreProblem(companion, target, storeValues)
         EndIf
         int[] tradeValues
         If resultText == "" && isTrade
@@ -3713,6 +3726,8 @@ int Function RunCommand(int commandHandle, string actionName)
             EndIf
             If actionName == ACTION_LOOT
                 resultText = StartLoot(companion, target, lootItem, followAgain)
+            ElseIf actionName == ACTION_STORE
+                resultText = StartStore(companion, target, storeValues, followAgain)
             ElseIf actionName == ACTION_SIT
                 ; A loot that gets cut short had made the companion wait. Once it gets up again it should follow as before
                 If followAgain
@@ -3804,7 +3819,7 @@ bool Function IsKnownAction(string actionName)
     If actionName == ACTION_RELEASE_HORSE || actionName == ACTION_SNEAK || actionName == ACTION_PASSIVE || actionName == ACTION_COVER
         Return true
     EndIf
-    If actionName == ACTION_LEAD || actionName == ACTION_AUTO_HEAL || actionName == ACTION_BUY || actionName == ACTION_SELL
+    If actionName == ACTION_LEAD || actionName == ACTION_AUTO_HEAL || actionName == ACTION_BUY || actionName == ACTION_SELL || actionName == ACTION_STORE
         Return true
     EndIf
     Return IsItemAction(actionName) || actionName == ACTION_FOLLOW || actionName == ACTION_WAIT || actionName == ACTION_ATTACK || actionName == ACTION_STAND_DOWN || actionName == ACTION_FLEE || actionName == ACTION_MOVE_TO || actionName == ACTION_LOOT || actionName == ACTION_SIT || actionName == ACTION_SLEEP
@@ -4562,6 +4577,142 @@ string Function DoHandOver(Actor companion, string actionName, int[] handOverVal
         handOverText = handOverText + " Not handed over: " + failedText + "."
     EndIf
     Return handOverText
+EndFunction
+
+; --------------------------------------------------------------- store
+; The companion walks to a container (or a dead body) like loot does and puts items of its own into it
+
+; Returns why the companion cannot put things into the target, or "" if it can
+string Function GetStoreProblem(Actor companion, ObjectReference target, int[] storeValues)
+    Actor targetActor = target as Actor
+    If targetActor
+        If !targetActor.IsDead()
+            Return target.GetDisplayName() + " is alive. You can only store things in containers and dead bodies; give them to the player with give."
+        EndIf
+    ElseIf !IsContainer(target)
+        Return target.GetDisplayName() + " is no targetContainer. Take one from 'Things' in STATE."
+    ElseIf target.IsLocked()
+        Return target.GetDisplayName() + " is locked."
+    EndIf
+    If storeValues.Length < ValuesPerHandOver
+        Return "The command named no items to store."
+    EndIf
+    Return ""
+EndFunction
+
+; Sends the companion to the targetContainer. Only call this after GetStoreProblem found nothing.
+; followAgain: a loot that this one replaces had already made a following companion wait
+string Function StartStore(Actor companion, ObjectReference targetContainer, int[] storeValues, bool followAgain)
+    _followAfterLoot = followAgain || !IsWaiting(companion)
+    SetWaiting(companion, true)
+    _isLootWalk = true
+    _isStore = true
+    _storeValues = storeValues
+    _lootItem = None
+    _walkTarget = targetContainer
+    StartWalk()
+    int kinds = storeValues.Length / ValuesPerHandOver
+    Return "You walk to " + GetLootName(targetContainer) + " to put " + kinds + " kinds of items into it. Your next STATE tells you what went in."
+EndFunction
+
+; Called by FinishLoot when the walk of a store is over: the companion goes through the container and puts the
+; items in. Returns the text for the AI; _isStoreOk tells whether anything went in
+string Function DoStore(Actor companion, ObjectReference targetContainer, int[] storeValues)
+    _isStoreOk = false
+    string containerName = GetLootName(targetContainer)
+    If targetContainer.IsDisabled()
+        Return "You stored nothing: " + containerName + " is gone."
+    EndIf
+    If !(targetContainer as Actor) && targetContainer.IsLocked()
+        Return "You stored nothing: " + containerName + " is locked."
+    EndIf
+    ; What the script moves itself is no news for the events of the plugin
+    If _nativeVersion >= NativeVersionWithEvents
+        KI_MCP_Gefaehrte_Native.SkipTransferEvents(true)
+    EndIf
+    string doneText = ""
+    string failedText = ""
+    int doneKinds = 0
+    int place = 0
+    int index = 0
+    While index + ValuesPerHandOver <= storeValues.Length
+        place += 1
+        Form item = GetFormFromHalves(storeValues[index], storeValues[index + 1])
+        int wantedCount = storeValues[index + 2]
+        If !item || (item as ObjectReference)
+            failedText = AddToList(failedText, "number " + place + " of your list (no such item)")
+        Else
+            int count = companion.GetItemCount(item)
+            If count <= 0
+                failedText = AddToList(failedText, item.GetName() + " (you have none)")
+            ElseIf companion.IsEquipped(item)
+                failedText = AddToList(failedText, item.GetName() + " (you wear or hold it, unequip it first)")
+            Else
+                If wantedCount > 0 && wantedCount < count
+                    count = wantedCount
+                EndIf
+                ; The "true" keeps the game from showing a message
+                companion.RemoveItem(item, count, true, targetContainer)
+                doneKinds += 1
+                If doneKinds <= HandOverNamedCount
+                    doneText = AddToList(doneText, count + " " + item.GetName())
+                EndIf
+            EndIf
+        EndIf
+        index += ValuesPerHandOver
+    EndWhile
+    If _nativeVersion >= NativeVersionWithEvents
+        KI_MCP_Gefaehrte_Native.SkipTransferEvents(false)
+    EndIf
+    _isStoreOk = doneKinds > 0
+    If doneKinds > HandOverNamedCount
+        doneText = doneText + " and " + (doneKinds - HandOverNamedCount) + " more kinds of items"
+    EndIf
+    string storeText = "Nothing went into " + containerName + "."
+    If doneKinds > 0
+        storeText = "You put into " + containerName + ": " + doneText + "."
+    EndIf
+    If failedText != ""
+        storeText = storeText + " Not stored: " + failedText + "."
+    EndIf
+    Return storeText + " " + containerName + " now holds " + targetContainer.GetNumItems() + " kinds of items."
+EndFunction
+
+; The end of the walk of a store (see FinishLoot): through the targetContainer, items in, up again, report
+Function FinishStore(Actor companion, ObjectReference targetContainer, int ownWalkNumber, bool hasArrived)
+    int[] storeValues = _storeValues
+    _storeValues = new int[1]
+    bool isDown = StartLootAnimation(companion, targetContainer)
+    If isDown
+        Utility.Wait(LootKneelSeconds)
+        If ownWalkNumber != _walkNumber
+            ; A newer command has taken over meanwhile: the companion gets up and puts nothing in
+            EndLootAnimation(companion, targetContainer, true)
+            AddReport("You stepped back from " + GetLootName(targetContainer) + " without storing anything, because your next command came first.")
+            Return
+        EndIf
+    EndIf
+    string reportText = DoStore(companion, targetContainer, storeValues)
+    If !hasArrived && !isDown
+        reportText = reportText + " You did not get all the way there."
+    EndIf
+    If isDown
+        If ownWalkNumber == _walkNumber
+            Utility.Wait(LootAfterSeconds)
+        EndIf
+        EndLootAnimation(companion, targetContainer, ownWalkNumber != _walkNumber)
+    EndIf
+    If _isStoreOk
+        AddReport(reportText)
+    Else
+        AddFailReport(reportText)
+    EndIf
+    If ownWalkNumber == _walkNumber
+        If _followAfterLoot
+            SetWaiting(companion, false)
+        EndIf
+        _isLooting = false
+    EndIf
 EndFunction
 
 ; --------------------------------------------------------------- favorites
@@ -6429,6 +6580,12 @@ EndFunction
 ; Called when the walk to the body or container is over. The companion takes the things wherever it stands then:
 ; how close it got is not checked, because measuring that kept failing in the game although it stood next to the body
 Function FinishLoot(Actor companion, ObjectReference corpse, Form item, int ownWalkNumber, bool hasArrived)
+    If _isStore
+        ; The walk led to a container to put things into (see store)
+        _isStore = false
+        FinishStore(companion, corpse, ownWalkNumber, hasArrived)
+        Return
+    EndIf
     If _isTrade
         ; The walk led to a merchant (see buy and sell)
         _isTrade = false
@@ -6831,7 +6988,7 @@ bool Function IsOnFootAction(string actionName, int commandHandle)
     If actionName == ACTION_ENTER || actionName == ACTION_LOOT || actionName == ACTION_SIT || actionName == ACTION_SLEEP || actionName == ACTION_PICK_UP
         Return true
     EndIf
-    If actionName == ACTION_LEAD || actionName == ACTION_BUY || actionName == ACTION_SELL
+    If actionName == ACTION_LEAD || actionName == ACTION_BUY || actionName == ACTION_SELL || actionName == ACTION_STORE
         Return true
     EndIf
     Return actionName == ACTION_MAKE_ROOM || actionName == ACTION_OPEN || actionName == ACTION_CLOSE
@@ -8992,6 +9149,7 @@ Function EndWalk()
     _isCoverWalk = false
     _isPickUp = false
     _isTrade = false
+    _isStore = false
     _lootItem = None
     _walkRestartCount = 0
     ; A companion that waited for the player while leading had its eyes on the player
