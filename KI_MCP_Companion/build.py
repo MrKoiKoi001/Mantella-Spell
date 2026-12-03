@@ -19,6 +19,7 @@ Only the Python standard library is used.
 """
 import argparse
 import configparser
+import fnmatch
 import json
 import glob
 import os
@@ -59,8 +60,12 @@ SILENCE_SECONDS = 0.2
 # Open Animation Replacer then gives a character with that rank the animations of the folder of the mood, as long as
 # its weapon is put away. The animations are not part of this repository: they come from other mods of the mod list
 # (Nolvus) and are copied from there when building. Each line names the mod folder, the folder in it below
-# OpenAnimationReplacer, a file there ("*" = every .hkx there) and where it goes in the folder of the mood
-# (a folder for "*", a file otherwise). A mood without a line only changes the face
+# OpenAnimationReplacer, a file there (with * the .hkx files whose names fit, eg "mt_walk*") and where it goes in the
+# folder of the mood (a folder with *, a file otherwise). A mood without a line only changes the face.
+# Tested in the game on 03.12.2026: the stances of Arm Movement Animations as mt_idle put the character into a T-pose
+# (confident, playful, annoyed), so those moods have no animations for now. The runs of EVG Injured and of
+# Female Runway looked like a sped-up walk, so exhausted and pleased only change the walk and the character runs as
+# usual. cold works with walk, run and stance
 MOOD_FACTION_FORM_ID = "825"
 OAR_FOLDER = os.path.join("meshes", "actors", "character", "animations", "OpenAnimationReplacer")
 MOOD_FOLDER_NAME = "KI MCP Stimmungen"
@@ -71,24 +76,20 @@ CONDITIONAL_IDLES_MOD = "EVG Conditional Idles"
 RUNWAY_MOD = "Female Runway Animations - NPC - Female Idle Walk Run"
 NOLVUS_MOVEMENT = "Nolvus OAR NPC Movement Framework"
 MOODS = [
-    # Hands on the hips while standing
-    (1, "confident", [(ARM_MOVEMENT_MOD, "AMA/28honhipsO/_variants_offsetarmscrossed", "longhonhipsF.hkx", "female/mt_idle.hkx"),
-                      (ARM_MOVEMENT_MOD, "AMA/28honhipsO/_variants_offsetarmscrossed", "longhonhipsM.hkx", "male/mt_idle.hkx")]),
-    # The playful stance with the arms (one animation for women and men)
-    (2, "playful", [(ARM_MOVEMENT_MOD, "AMA/57ofplayf", "offsetarmscrossed.hkx", "female/mt_idle.hkx"),
-                    (ARM_MOVEMENT_MOD, "AMA/57ofplayf", "offsetarmscrossed.hkx", "male/mt_idle.hkx")]),
-    # Arms tightly crossed while standing
-    (3, "annoyed", [(ARM_MOVEMENT_MOD, "AMA/30crossedO/_variants_offsetarmscrossed", "longtfoldedF.hkx", "female/mt_idle.hkx"),
-                    (ARM_MOVEMENT_MOD, "AMA/30crossedO/_variants_offsetarmscrossed", "longtfoldedM.hkx", "male/mt_idle.hkx")]),
-    # The injured walk, run and stance of EVG Conditional Idles
-    (4, "exhausted", [(CONDITIONAL_IDLES_MOD, "EVGCI/NPC Injured/female", "*", "female"),
-                      (CONDITIONAL_IDLES_MOD, "EVGCI/NPC Injured/male", "*", "male")]),
+    # Only the face (the stances of Arm Movement Animations gave a T-pose)
+    (1, "confident", []),
+    (2, "playful", []),
+    (3, "annoyed", []),
+    # The injured walk and stance of EVG Conditional Idles, the run stays
+    (4, "exhausted", [(CONDITIONAL_IDLES_MOD, "EVGCI/NPC Injured/female", "mt_walk*", "female"),
+                      (CONDITIONAL_IDLES_MOD, "EVGCI/NPC Injured/female", "mt_idle.hkx", "female/mt_idle.hkx"),
+                      (CONDITIONAL_IDLES_MOD, "EVGCI/NPC Injured/male", "mt_walk*", "male"),
+                      (CONDITIONAL_IDLES_MOD, "EVGCI/NPC Injured/male", "mt_idle.hkx", "male/mt_idle.hkx")]),
     # The freezing walk, run and stance of EVG Conditional Idles
     (5, "cold", [(CONDITIONAL_IDLES_MOD, "EVGCI/NPC Cold/female", "*", "female"),
                  (CONDITIONAL_IDLES_MOD, "EVGCI/NPC Cold/male", "*", "male")]),
-    # The runway walk and run (only for women), the stance stays
-    (6, "pleased", [(RUNWAY_MOD, NOLVUS_MOVEMENT + "/NPC Walk No Armor/female", "*", "female"),
-                    (RUNWAY_MOD, NOLVUS_MOVEMENT + "/NPC Run No Armor/female", "*", "female")]),
+    # The runway walk (only for women), the run and the stance stay
+    (6, "pleased", [(RUNWAY_MOD, NOLVUS_MOVEMENT + "/NPC Walk No Armor/female", "mt_walk*", "female")]),
 ]
 # The folders of the mod in Mod Organizer, several with ; between them
 SETTINGS_KEY_MOD_FOLDER = "mod_folder"
@@ -345,12 +346,16 @@ def build_moods(animations_folder: str) -> bool:
                 "description": "Walk and stance of the companion for the command mood. Made by build.py from other animation mods."})
     for rank, name, sources in MOODS:
         mood_folder = os.path.join(target_root, name)
+        if len(sources) == 0:
+            say("Mood " + str(rank) + " '" + name + "': no animations, only the face")
+            continue
         write_json(os.path.join(mood_folder, "config.json"), mood_config(rank, name))
         copied = 0
         for mod, folder, file_name, target in sources:
             source_folder = os.path.join(animations_folder, mod, OAR_FOLDER, *folder.split("/"))
-            if file_name == "*":
-                files = sorted(entry for entry in os.listdir(source_folder) if entry.lower().endswith(".hkx")) if os.path.isdir(source_folder) else []
+            if "*" in file_name:
+                files = sorted(entry for entry in os.listdir(source_folder)
+                               if entry.lower().endswith(".hkx") and fnmatch.fnmatch(entry.lower(), file_name.lower())) if os.path.isdir(source_folder) else []
                 pairs = [(os.path.join(source_folder, entry), os.path.join(mood_folder, *target.split("/"), entry)) for entry in files]
             else:
                 pairs = [(os.path.join(source_folder, file_name), os.path.join(mood_folder, *target.split("/")))]
