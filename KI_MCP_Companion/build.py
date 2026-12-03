@@ -2,6 +2,8 @@
 
     python build.py              compile the scripts and build the plugin into .\\build
     python build.py --install    build, then copy everything into the game folder and activate the plugin
+    python build.py --mod        build, then copy everything into the folder of the mod in Mod Organizer (mod_folder
+                                 in the settings of the companion server, eg in Nolvus). Tick it there yourself
 
 What it needs on this PC:
 - The Creation Kit from Steam (for PapyrusCompiler.exe and the script sources of the game)
@@ -15,6 +17,7 @@ Only the Python standard library is used.
 """
 import argparse
 import configparser
+import json
 import glob
 import os
 import shutil
@@ -49,9 +52,47 @@ SEQ_QUEST_IDS = [0x01000803]
 SILENCE_SAMPLE_RATE = 22050
 SILENCE_SECONDS = 0.2
 
+# The command mood: the game mod puts the companion into the faction KI_MCP_Gefaehrte_MoodFaction of the plugin with
+# the rank of the mood (MOODS in src/companion/companion_constants.py of the Mantella fork; the ranks have to match).
+# Open Animation Replacer then gives a character with that rank the animations of the folder of the mood, as long as
+# its weapon is put away. The animations are not part of this repository: they come from other mods of the mod list
+# (Nolvus) and are copied from there when building. Each line names the mod folder, the folder in it below
+# OpenAnimationReplacer, a file there ("*" = every .hkx there) and where it goes in the folder of the mood
+# (a folder for "*", a file otherwise). A mood without a line only changes the face
+MOOD_FACTION_FORM_ID = "825"
+OAR_FOLDER = os.path.join("meshes", "actors", "character", "animations", "OpenAnimationReplacer")
+MOOD_FOLDER_NAME = "KI MCP Stimmungen"
+# Above every walk and stance of Nolvus (its walks of NPCs go up to 10005055), so a mood wins over them
+MOOD_PRIORITY = 2100000000
+ARM_MOVEMENT_MOD = "Arm Movement Animations"
+CONDITIONAL_IDLES_MOD = "EVG Conditional Idles"
+RUNWAY_MOD = "Female Runway Animations - NPC - Female Idle Walk Run"
+NOLVUS_MOVEMENT = "Nolvus OAR NPC Movement Framework"
+MOODS = [
+    # Hands on the hips while standing
+    (1, "confident", [(ARM_MOVEMENT_MOD, "AMA/28honhipsO/_variants_offsetarmscrossed", "longhonhipsF.hkx", "female/mt_idle.hkx"),
+                      (ARM_MOVEMENT_MOD, "AMA/28honhipsO/_variants_offsetarmscrossed", "longhonhipsM.hkx", "male/mt_idle.hkx")]),
+    # The playful stance with the arms (one animation for women and men)
+    (2, "playful", [(ARM_MOVEMENT_MOD, "AMA/57ofplayf", "offsetarmscrossed.hkx", "female/mt_idle.hkx"),
+                    (ARM_MOVEMENT_MOD, "AMA/57ofplayf", "offsetarmscrossed.hkx", "male/mt_idle.hkx")]),
+    # Arms tightly crossed while standing
+    (3, "annoyed", [(ARM_MOVEMENT_MOD, "AMA/30crossedO/_variants_offsetarmscrossed", "longtfoldedF.hkx", "female/mt_idle.hkx"),
+                    (ARM_MOVEMENT_MOD, "AMA/30crossedO/_variants_offsetarmscrossed", "longtfoldedM.hkx", "male/mt_idle.hkx")]),
+    # The injured walk, run and stance of EVG Conditional Idles
+    (4, "exhausted", [(CONDITIONAL_IDLES_MOD, "EVGCI/NPC Injured/female", "*", "female"),
+                      (CONDITIONAL_IDLES_MOD, "EVGCI/NPC Injured/male", "*", "male")]),
+    # The freezing walk, run and stance of EVG Conditional Idles
+    (5, "cold", [(CONDITIONAL_IDLES_MOD, "EVGCI/NPC Cold/female", "*", "female"),
+                 (CONDITIONAL_IDLES_MOD, "EVGCI/NPC Cold/male", "*", "male")]),
+    # The runway walk and run (only for women), the stance stays
+    (6, "pleased", [(RUNWAY_MOD, NOLVUS_MOVEMENT + "/NPC Walk No Armor/female", "*", "female"),
+                    (RUNWAY_MOD, NOLVUS_MOVEMENT + "/NPC Run No Armor/female", "*", "female")]),
+]
+SETTINGS_KEY_MOD_FOLDER = "mod_folder"
+
 DEFAULT_CREATION_KIT_FOLDER = r"F:\SteamLibrary\steamapps\common\skyrim"
 DEFAULT_GAME_FOLDER = r"F:\SteamLibrary\steamapps\common\SkyrimVR"
-DEFAULT_GAME_FOLDER_SE = r"E:\SteamLibrary\steamapps\common\Skyrim Special Edition"
+DEFAULT_GAME_FOLDER_SE = r"F:\SteamLibrary\steamapps\common\Skyrim Special Edition"
 # Folder below %LOCALAPPDATA% in which the game keeps plugins.txt
 DEFAULT_APPDATA_NAME = "Skyrim VR"
 DEFAULT_APPDATA_NAME_SE = "Skyrim Special Edition"
@@ -261,6 +302,80 @@ def build_plugin() -> str:
     return plugin
 
 
+# ------------------------------------------------------------------ moods
+
+def mood_config(rank: int, name: str) -> dict:
+    """The settings of the folder of one mood for Open Animation Replacer: the rank in the faction of moods, and the weapon put away"""
+    return {
+        "name": name,
+        "description": "KI MCP Gefaehrte: the mood '" + name + "' (rank " + str(rank) + " in KI_MCP_Gefaehrte_MoodFaction). Made by build.py.",
+        "priority": MOOD_PRIORITY + rank,
+        "conditions": [
+            {"condition": "FactionRank", "requiredVersion": "1.0.0.0",
+             "Faction": {"pluginName": PLUGIN_NAME, "formID": MOOD_FACTION_FORM_ID},
+             "Comparison": "==", "Numeric value": {"value": float(rank)}},
+            {"condition": "IsWeaponDrawn", "requiredVersion": "1.0.0.0", "negated": True},
+        ],
+    }
+
+
+def write_json(file: str, content: dict) -> None:
+    os.makedirs(os.path.dirname(file), exist_ok=True)
+    with open(file, "w", encoding="utf-8", newline="\r\n") as opened:
+        opened.write(json.dumps(content, indent=4) + "\n")
+
+
+def build_moods(animations_folder: str) -> bool:
+    """Puts the folders of the moods for Open Animation Replacer into build\\meshes, with the animations copied from
+    the mods in animations_folder (the mods folder of Mod Organizer). Returns whether there is anything to install"""
+    target_root = os.path.join(BUILD_FOLDER, OAR_FOLDER, MOOD_FOLDER_NAME)
+    if os.path.isdir(target_root):
+        shutil.rmtree(target_root)
+    say()
+    if animations_folder == "" or not os.path.isdir(animations_folder):
+        say("NOTE: No mods folder for the animations of the moods (mod_folder in the settings, or --animations-from). "
+            "The command mood will only change the face.")
+        return False
+    say("Moods: animations from " + animations_folder)
+    write_json(os.path.join(target_root, "config.json"),
+               {"name": "KI MCP Gefaehrte - Stimmungen", "author": "KI MCP Gefaehrte",
+                "description": "Walk and stance of the companion for the command mood. Made by build.py from other animation mods."})
+    for rank, name, sources in MOODS:
+        mood_folder = os.path.join(target_root, name)
+        write_json(os.path.join(mood_folder, "config.json"), mood_config(rank, name))
+        copied = 0
+        for mod, folder, file_name, target in sources:
+            source_folder = os.path.join(animations_folder, mod, OAR_FOLDER, *folder.split("/"))
+            if file_name == "*":
+                files = sorted(entry for entry in os.listdir(source_folder) if entry.lower().endswith(".hkx")) if os.path.isdir(source_folder) else []
+                pairs = [(os.path.join(source_folder, entry), os.path.join(mood_folder, *target.split("/"), entry)) for entry in files]
+            else:
+                pairs = [(os.path.join(source_folder, file_name), os.path.join(mood_folder, *target.split("/")))]
+            if len(pairs) == 0 or not all(os.path.isfile(source) for source, _ in pairs):
+                say("WARNING: Missing for the mood '" + name + "': " + os.path.join(source_folder, file_name)
+                    + ". Is the mod '" + mod + "' installed there?")
+                continue
+            for source, target_file in pairs:
+                os.makedirs(os.path.dirname(target_file), exist_ok=True)
+                shutil.copyfile(source, target_file)
+                copied += 1
+        say("Mood " + str(rank) + " '" + name + "': " + str(copied) + " animations")
+    return True
+
+
+def install_moods(data_folder: str) -> None:
+    """Copies the folders of the moods from build\\meshes, after taking away the ones of an earlier build"""
+    source_root = os.path.join(BUILD_FOLDER, OAR_FOLDER, MOOD_FOLDER_NAME)
+    target_root = os.path.join(data_folder, OAR_FOLDER, MOOD_FOLDER_NAME)
+    try:
+        if os.path.isdir(target_root):
+            shutil.rmtree(target_root)
+        shutil.copytree(source_root, target_root)
+    except OSError as error:
+        raise BuildError("Could not copy the animations of the moods to " + target_root + ": " + str(error))
+    say("Copied  " + target_root)
+
+
 # ------------------------------------------------------------------ install
 
 def copy_file(source: str, target_folder: str) -> None:
@@ -390,13 +505,9 @@ def install_seq_file(data_folder: str) -> None:
     say("Written " + seq_file)
 
 
-def install(game_folder: str, plugins_file: str, compiled_files: List[str], plugin: str, is_vr: bool = True) -> None:
-    data_folder = os.path.join(game_folder, "Data")
-    if not os.path.isdir(data_folder):
-        raise BuildError("No Data folder in " + game_folder + ". Pass the game folder with --game <folder>.")
+def install_files(data_folder: str, compiled_files: List[str], plugin: str, is_vr: bool, has_moods: bool) -> None:
+    """Copies everything the game needs into a Data folder, or into the folder of the mod in Mod Organizer"""
     skse_plugins_folder = os.path.join(data_folder, "SKSE", "Plugins")
-    say()
-    say("Installing into " + game_folder)
     copy_file(plugin, data_folder)
     for compiled_file in compiled_files:
         copy_file(compiled_file, os.path.join(data_folder, "Scripts"))
@@ -413,12 +524,48 @@ def install(game_folder: str, plugins_file: str, compiled_files: List[str], plug
     else:
         say("NOTE: " + native_plugin + " is missing. The mod works without it, but the AI does not get the quests. "
             "Download the DLL from the last successful build of the plugin repository on GitHub (Actions, Artifacts) and put it there.")
-    check_address_library(game_folder, skse_plugins_folder, is_vr)
     install_voice_folders(data_folder)
     install_seq_file(data_folder)
+    if has_moods:
+        install_moods(data_folder)
+
+
+def install(game_folder: str, plugins_file: str, compiled_files: List[str], plugin: str, is_vr: bool = True, has_moods: bool = False) -> None:
+    data_folder = os.path.join(game_folder, "Data")
+    if not os.path.isdir(data_folder):
+        raise BuildError("No Data folder in " + game_folder + ". Pass the game folder with --game <folder>.")
+    say()
+    say("Installing into " + game_folder)
+    install_files(data_folder, compiled_files, plugin, is_vr, has_moods)
+    check_address_library(game_folder, os.path.join(data_folder, "SKSE", "Plugins"), is_vr)
     activate_plugin(plugins_file)
     if len(glob.glob(os.path.join(game_folder, "skse*_loader.exe"))) == 0:
         say("WARNING: No SKSE loader (skse..._loader.exe) in " + game_folder + ". The mod needs SKSE.")
+
+
+def install_into_mod(mod_folder: str, compiled_files: List[str], plugin: str, is_vr: bool, has_moods: bool) -> None:
+    """Like install, but into the folder of the mod in Mod Organizer: that one ticks the plugin and has SKSE and the
+    Address Library in other mods"""
+    if mod_folder == "":
+        raise BuildError("No folder of the mod in Mod Organizer: set mod_folder in the settings of the companion server, or pass --mod-folder <folder>.")
+    if not os.path.isdir(os.path.dirname(mod_folder.rstrip("\\/"))):
+        raise BuildError("The mods folder " + os.path.dirname(mod_folder.rstrip("\\/")) + " does not exist. Check mod_folder in the settings.")
+    os.makedirs(mod_folder, exist_ok=True)
+    say()
+    say("Installing into the mod folder " + mod_folder + " (close Mod Organizer first, or it may not see the new files until it refreshes)")
+    install_files(mod_folder, compiled_files, plugin, is_vr, has_moods)
+    say("In Mod Organizer: tick the mod '" + os.path.basename(mod_folder.rstrip("\\/")) + "' and the plugin " + PLUGIN_NAME + ", if they are not ticked yet.")
+
+
+def read_setting(settings_file: str, key: str) -> str:
+    """One value of the settings of the companion server ("" if there is none)"""
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        with open(settings_file, "r", encoding="utf-8-sig") as opened:
+            parser.read_file(opened)
+    except (OSError, configparser.Error, UnicodeDecodeError):
+        return ""
+    return parser.get(SETTINGS_SECTION, key, fallback="").strip().strip('"').strip()
 
 
 def main() -> int:
@@ -431,7 +578,15 @@ def main() -> int:
                              "and where it is (default: %(default)s)")
     parser.add_argument("--game", default="", help="Folder of the game (default: the one the settings name)")
     parser.add_argument("--plugins-file", default="", help="The plugins.txt of the game (default: the one of the game the settings name, below %%LOCALAPPDATA%%)")
+    parser.add_argument("--mod", action="store_true", help="Copy the result into the folder of the mod in Mod Organizer instead of the game folder")
+    parser.add_argument("--mod-folder", default="", help="The folder of the mod in Mod Organizer (default: mod_folder in the settings)")
+    parser.add_argument("--animations-from", default="", help="The mods folder of Mod Organizer the animations of the moods are taken from "
+                                                               "(default: the folder the mod folder is in)")
     arguments = parser.parse_args()
+    if arguments.mod_folder == "":
+        arguments.mod_folder = read_setting(arguments.settings, SETTINGS_KEY_MOD_FOLDER)
+    if arguments.animations_from == "" and arguments.mod_folder != "":
+        arguments.animations_from = os.path.dirname(arguments.mod_folder.rstrip("\\/"))
     is_vr, settings_game_folder, game_note = read_game_choice(arguments.settings)
     if arguments.game == "":
         arguments.game = settings_game_folder
@@ -445,10 +600,13 @@ def main() -> int:
         say("Game folder: " + arguments.game)
         compiled_files = compile_scripts(arguments.creation_kit, arguments.game)
         plugin = build_plugin()
+        has_moods = build_moods(arguments.animations_from)
         if arguments.install:
-            install(arguments.game, arguments.plugins_file, compiled_files, plugin, is_vr)
+            install(arguments.game, arguments.plugins_file, compiled_files, plugin, is_vr, has_moods)
+        if arguments.mod:
+            install_into_mod(arguments.mod_folder, compiled_files, plugin, is_vr, has_moods)
         say()
-        if arguments.install:
+        if arguments.install or arguments.mod:
             say("DONE. Built and installed. Start the game through the SKSE loader.")
         else:
             say("DONE. The result is in " + BUILD_FOLDER + ". To put it into the game: python build.py --install")

@@ -164,7 +164,7 @@ int Property OpenStateOpen = 1 AutoReadOnly
 int Property OpenStateOpening = 2 AutoReadOnly
 ; Goes up whenever the lists of numbers in the state change their length or meaning, together with GAME_PROTOCOL
 ; in src/companion/game_state.py of the Mantella fork. So the server can tell a game mod that is older or newer than itself
-int Property ProtocolNumber = 27 AutoReadOnly
+int Property ProtocolNumber = 28 AutoReadOnly
 ; How many characters (and how many things of each kind) one state lists: what holds if the server names no number,
 ; and the most it can ask for. Papyrus only takes a plain number as the length of an array, so the lists
 ; in AddNearbyToState have room for the highest number
@@ -444,6 +444,10 @@ string Property ACTION_RELEASE_HORSE = "release_horse" AutoReadOnly
 ; The horse of the companion belongs to a faction of this mod that the player and the companion are both in: the
 ; game lets a character ride a horse it owns, and the player can still ride it without stealing it
 int Property HorseFactionFormId = 0x00000818 AutoReadOnly
+; mood: the faction of this mod whose rank tells how the companion feels (not in it = no mood). Open Animation
+; Replacer gives a character with a rank the walk and the stance of that mood, from the animation files build.py
+; copies into the mod (folder OpenAnimationReplacer\KI MCP Stimmungen). The ranks are MOODS in companion_constants.py
+int Property MoodFactionFormId = 0x00000825 AutoReadOnly
 ; "PlayerFaction" of the game: a horse the player bought belongs to it
 int Property PlayerFactionFormId = 0x00000DB1 AutoReadOnly
 string Property ACTION_MOUNT = "mount" AutoReadOnly
@@ -1020,6 +1024,10 @@ string Property ACTION_SAY_TALK = "say_talk" AutoReadOnly
 string Property ACTION_SAY_END = "say_end" AutoReadOnly
 string Property ACTION_ENTER = "enter" AutoReadOnly
 string Property ACTION_EXPRESSION = "expression" AutoReadOnly
+; mood: how the companion feels, shown by its walk, its stance and its face (from protocol 28 on). The name of the look
+; that goes with the mood comes in KEY_COMMAND_LOOK ("" = none)
+string Property ACTION_MOOD = "mood" AutoReadOnly
+string Property KEY_COMMAND_LOOK = "companion_look" AutoReadOnly
 string Property ACTION_MAKE_ROOM = "make_room" AutoReadOnly
 string Property ACTION_FACE = "face" AutoReadOnly
 string Property ACTION_MOVE = "move" AutoReadOnly
@@ -1122,6 +1130,11 @@ bool _isEnterWalk = false
 ObjectReference _entryDoor
 ; expression: how the companion looks because of it, as the AI named it ("" = its own face)
 string _expressionName = ""
+; mood: the faction of moods, the mood the companion is in as the AI named it ("" = none) and the look that came with
+; it ("" = none), so that a new mood only takes off a look the AI did not change with expression since
+Faction _moodFaction
+string _moodName = ""
+string _moodLookName = ""
 ; say: the number of the sentence that was started last, whom the companion looks at only because it speaks
 ; (None = nobody), whether its face carries a look only because it speaks, and whether an animation of say was played
 int _sayNumber = 0
@@ -1846,6 +1859,9 @@ int Function BuildState()
         If _expressionName != ""
             SetStringSafely(stateHandle, "companion_expression", _expressionName)
         EndIf
+        If _moodName != "" && IsInMood(companion)
+            SetStringSafely(stateHandle, "companion_mood", _moodName)
+        EndIf
         AddHandTypesToState(stateHandle, companion)
         If _isPassive && _passiveActor == companion
             SKSE_HTTP.setInt(stateHandle, "companion_passive", 1 + ToNumber(_isCalm))
@@ -2152,6 +2168,9 @@ int Function BuildQuickState()
     EndIf
     If companion && _expressionName != ""
         SetStringSafely(stateHandle, "companion_expression", _expressionName)
+    EndIf
+    If companion && _moodName != "" && IsInMood(companion)
+        SetStringSafely(stateHandle, "companion_mood", _moodName)
     EndIf
     AddHandTypesToState(stateHandle, companion)
     If companion && _isPassive && _passiveActor == companion
@@ -3195,7 +3214,7 @@ int Function RunCommand(int commandHandle, string actionName)
         handOverValues = SKSE_HTTP.getIntArray(commandHandle, KEY_COMMAND_ITEMS)
     EndIf
     If !IsKnownAction(actionName)
-        resultText = "The game mod cannot do '" + actionName + "' yet. So far it can do follow, wait, attack, stand_down, flee, move_to, move, enter, open, close, make_room, face, loot, pick_up, sit, sleep, look_at, gesture, expression, say, sheathe, draw, cast_spell, claim_horse, mount, dismount, ride_lock, call_horse, rename_horse, sneak, lead, auto_heal, buy, sell, equip, unequip, give, take, drop and store."
+        resultText = "The game mod cannot do '" + actionName + "' yet. So far it can do follow, wait, attack, stand_down, flee, move_to, move, enter, open, close, make_room, face, loot, pick_up, sit, sleep, look_at, gesture, expression, mood, say, sheathe, draw, cast_spell, claim_horse, mount, dismount, ride_lock, call_horse, rename_horse, sneak, lead, auto_heal, buy, sell, equip, unequip, give, take, drop and store."
     ElseIf !companion
         resultText = "You have no character in the game yet. The player has to take a follower along first, then that follower is you."
     ElseIf companion.IsDead()
@@ -3511,6 +3530,12 @@ int Function RunCommand(int commandHandle, string actionName)
             _isSayFaceSet = false
             resultText = "You look " + moodName + " now. Your face stays like this until 'expression' with 'none'."
         EndIf
+    ElseIf actionName == ACTION_MOOD
+        ; The server knows the moods by name and sends the rank in the faction of moods in the count (0 = no mood), the
+        ; number of the look that goes with it in companion_face (below 0 = none), its name in companion_look and how
+        ; strong it is in percent where loot has the lower half of an item ID
+        isOk = GetMoodFaction() != None
+        resultText = SetMood(companion, SKSE_HTTP.getInt(commandHandle, KEY_COMMAND_COUNT, 0), SKSE_HTTP.getString(commandHandle, KEY_COMMAND_DETAIL, ""), SKSE_HTTP.getInt(commandHandle, KEY_COMMAND_FACE, -1), SKSE_HTTP.getString(commandHandle, KEY_COMMAND_LOOK, ""), SKSE_HTTP.getInt(commandHandle, KEY_COMMAND_ITEM_LOW, 100))
     ElseIf actionName == ACTION_GESTURE
         ; The server knows the gestures by name and sends the ID of the animation, and for a gesture with a short name
         ; also the animation for sitting and the events. No ID at all means: end the gesture
@@ -3801,7 +3826,7 @@ int Function MakeResult(int commandHandle, bool isOk, string resultText)
 EndFunction
 
 bool Function IsKnownAction(string actionName)
-    If actionName == ACTION_LOOK_AT || actionName == ACTION_GESTURE || actionName == ACTION_SAY || actionName == ACTION_ENTER || actionName == ACTION_EXPRESSION || actionName == ACTION_MAKE_ROOM
+    If actionName == ACTION_LOOK_AT || actionName == ACTION_GESTURE || actionName == ACTION_SAY || actionName == ACTION_ENTER || actionName == ACTION_EXPRESSION || actionName == ACTION_MAKE_ROOM || actionName == ACTION_MOOD
         Return true
     EndIf
     If actionName == ACTION_FACE || actionName == ACTION_MOVE || actionName == ACTION_PICK_UP || actionName == ACTION_SAY_TALK || actionName == ACTION_SAY_END
@@ -7674,6 +7699,56 @@ Faction Function GetHorseFaction()
         _horseFaction = Game.GetFormFromFile(HorseFactionFormId, OwnPluginFile) as Faction
     EndIf
     Return _horseFaction
+EndFunction
+
+; mood: the faction whose rank tells the mood (None with a plugin from before it)
+Faction Function GetMoodFaction()
+    If !_moodFaction
+        _moodFaction = Game.GetFormFromFile(MoodFactionFormId, OwnPluginFile) as Faction
+    EndIf
+    Return _moodFaction
+EndFunction
+
+; Whether the companion is in a mood: it has a rank above 0 in the faction of moods
+bool Function IsInMood(Actor companion)
+    Faction moodFaction = GetMoodFaction()
+    Return moodFaction && companion.GetFactionRank(moodFaction) > 0
+EndFunction
+
+; mood: puts the companion into the mood with this rank (0 or below = no mood) and the look of the mood on its face
+; (look below 0 = none). Returns the text for the AI
+string Function SetMood(Actor companion, int rank, string moodName, int look, string lookName, int lookStrength)
+    Faction moodFaction = GetMoodFaction()
+    If !moodFaction
+        Return "The plugin of the game mod (KI_MCP_Gefaehrte.esp) is older than the command mood. Build and install the mod again."
+    EndIf
+    ; The look of the mood before comes off, unless the AI put another one on with expression since
+    If _moodLookName != "" && _expressionName == _moodLookName
+        companion.ClearExpressionOverride()
+        _expressionName = ""
+        _isSayFaceSet = false
+    EndIf
+    _moodLookName = ""
+    If rank <= 0
+        companion.RemoveFromFaction(moodFaction)
+        _moodName = ""
+        Return "You walk, stand and look as usual again."
+    EndIf
+    If !companion.IsInFaction(moodFaction)
+        companion.AddToFaction(moodFaction)
+    EndIf
+    companion.SetFactionRank(moodFaction, rank)
+    _moodName = moodName
+    If look >= 0 && look <= HighestMood && lookName != ""
+        If lookStrength < 1 || lookStrength > 100
+            lookStrength = 100
+        EndIf
+        companion.SetExpressionOverride(look, lookStrength)
+        _expressionName = lookName
+        _moodLookName = lookName
+        _isSayFaceSet = false
+    EndIf
+    Return "You are " + moodName + " now: your walk, your stance and your face show it until 'mood' with 'none'. With your weapon drawn, while you sneak or in the saddle you move as always."
 EndFunction
 
 ; claim_horse: a horse that belongs to someone else is not taken. For the game that would be a stolen horse
