@@ -1,9 +1,11 @@
 """Builds the companion mod for Skyrim and (on request) puts it into the game.
 
     python build.py              compile the scripts and build the plugin into .\\build
-    python build.py --install    build, then copy everything into the game folder and activate the plugin
-    python build.py --mod        build, then copy everything into the folder of the mod in Mod Organizer (mod_folder
-                                 in the settings of the companion server, eg in Nolvus). Tick it there yourself
+    python build.py --install    build, then copy everything into the folders of the mod in every Mod Organizer that
+                                 mod_folder in the settings of the companion server names (eg Nolvus and the
+                                 Mod Organizer of the Steam game). Tick it there yourself. Without mod_folder:
+                                 into the game folder, with the plugin activated, as before
+    python build.py --mod        the same as --install
 
 What it needs on this PC:
 - The Creation Kit from Steam (for PapyrusCompiler.exe and the script sources of the game)
@@ -88,6 +90,7 @@ MOODS = [
     (6, "pleased", [(RUNWAY_MOD, NOLVUS_MOVEMENT + "/NPC Walk No Armor/female", "*", "female"),
                     (RUNWAY_MOD, NOLVUS_MOVEMENT + "/NPC Run No Armor/female", "*", "female")]),
 ]
+# The folders of the mod in Mod Organizer, several with ; between them
 SETTINGS_KEY_MOD_FOLDER = "mod_folder"
 
 DEFAULT_CREATION_KIT_FOLDER = r"F:\SteamLibrary\steamapps\common\skyrim"
@@ -557,6 +560,28 @@ def install_into_mod(mod_folder: str, compiled_files: List[str], plugin: str, is
     say("In Mod Organizer: tick the mod '" + os.path.basename(mod_folder.rstrip("\\/")) + "' and the plugin " + PLUGIN_NAME + ", if they are not ticked yet.")
 
 
+def find_animations_folder(mod_folders: List[str]) -> str:
+    """The mods folder the animations of the moods come from: the first one a mod folder is in that holds one of
+    the mods MOODS names (Nolvus has them, another Mod Organizer may not). "" without mod folders"""
+    parents = [os.path.dirname(folder.rstrip("\\/")) for folder in mod_folders]
+    wanted_mods = {mod for _, _, sources in MOODS for mod, _, _, _ in sources}
+    for parent in parents:
+        if any(os.path.isdir(os.path.join(parent, mod)) for mod in wanted_mods):
+            return parent
+    return parents[0] if len(parents) > 0 else ""
+
+
+def prepare_game_voice_folders(game_folder: str) -> None:
+    """The companion server puts the voice into the Data folder of the game first (and from there into the folders of
+    voice_also_to), and it only speaks if the folder of the voice is there. So the voice folders stay in the game
+    folder, even when the mod itself only goes into Mod Organizer"""
+    data_folder = os.path.join(game_folder, "Data")
+    if os.path.isdir(data_folder):
+        install_voice_folders(data_folder)
+    else:
+        say("NOTE: No Data folder in " + game_folder + ", so no voice folders there. The companion server needs them for 'say'.")
+
+
 def read_setting(settings_file: str, key: str) -> str:
     """One value of the settings of the companion server ("" if there is none)"""
     parser = configparser.ConfigParser(interpolation=None)
@@ -578,15 +603,17 @@ def main() -> int:
                              "and where it is (default: %(default)s)")
     parser.add_argument("--game", default="", help="Folder of the game (default: the one the settings name)")
     parser.add_argument("--plugins-file", default="", help="The plugins.txt of the game (default: the one of the game the settings name, below %%LOCALAPPDATA%%)")
-    parser.add_argument("--mod", action="store_true", help="Copy the result into the folder of the mod in Mod Organizer instead of the game folder")
-    parser.add_argument("--mod-folder", default="", help="The folder of the mod in Mod Organizer (default: mod_folder in the settings)")
+    parser.add_argument("--mod", action="store_true", help="The same as --install")
+    parser.add_argument("--mod-folder", default="", help="The folders of the mod in Mod Organizer, several with ; between them "
+                                                         "(default: mod_folder in the settings)")
     parser.add_argument("--animations-from", default="", help="The mods folder of Mod Organizer the animations of the moods are taken from "
-                                                               "(default: the folder the mod folder is in)")
+                                                               "(default: the first folder a mod folder is in that holds them)")
     arguments = parser.parse_args()
     if arguments.mod_folder == "":
         arguments.mod_folder = read_setting(arguments.settings, SETTINGS_KEY_MOD_FOLDER)
-    if arguments.animations_from == "" and arguments.mod_folder != "":
-        arguments.animations_from = os.path.dirname(arguments.mod_folder.rstrip("\\/"))
+    mod_folders = [part.strip().strip('"').strip() for part in arguments.mod_folder.split(";") if part.strip().strip('"').strip() != ""]
+    if arguments.animations_from == "":
+        arguments.animations_from = find_animations_folder(mod_folders)
     is_vr, settings_game_folder, game_note = read_game_choice(arguments.settings)
     if arguments.game == "":
         arguments.game = settings_game_folder
@@ -601,10 +628,12 @@ def main() -> int:
         compiled_files = compile_scripts(arguments.creation_kit, arguments.game)
         plugin = build_plugin()
         has_moods = build_moods(arguments.animations_from)
-        if arguments.install:
+        if (arguments.install or arguments.mod) and len(mod_folders) > 0:
+            for mod_folder in mod_folders:
+                install_into_mod(mod_folder, compiled_files, plugin, is_vr, has_moods)
+            prepare_game_voice_folders(arguments.game)
+        elif arguments.install or arguments.mod:
             install(arguments.game, arguments.plugins_file, compiled_files, plugin, is_vr, has_moods)
-        if arguments.mod:
-            install_into_mod(arguments.mod_folder, compiled_files, plugin, is_vr, has_moods)
         say()
         if arguments.install or arguments.mod:
             say("DONE. Built and installed. Start the game through the SKSE loader.")
